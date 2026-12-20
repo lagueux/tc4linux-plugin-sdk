@@ -1,0 +1,20 @@
+# Build outputs
+build/
+dist/
+cmake-build-*/
+compile_commands.json
+
+# IDE / OS / local tooling state
+.idea/
+.vscode/
+.cache/
+.claude/
+.codex/
+.DS_Store
+
+# Local environment secrets
+.env
+.env.local
+
+# UAT sandbox runs (keep uat/ fixtures and .zip files tracked)
+uat/sandbox/
