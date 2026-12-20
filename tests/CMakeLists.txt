@@ -25,6 +25,7 @@ add_executable(tc4_pluginsdk_tests
   plugin_server_fs_tests.cpp
   plugin_server_dispatch_tests.cpp
   sample_memoryfs_tests.cpp
+  plugin_server_adversarial_tests.cpp
 )
 
 set_target_properties(tc4_pluginsdk_tests PROPERTIES

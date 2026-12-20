@@ -1,0 +1,7 @@
+{
+  "id": "com.example.uat.fetchcontent",
+  "displayName": "UAT FetchContent consumer",
+  "version": "1.0.0",
+  "types": ["filesystem"],
+  "executable": "uat_fetchcontent_plugin"
+}

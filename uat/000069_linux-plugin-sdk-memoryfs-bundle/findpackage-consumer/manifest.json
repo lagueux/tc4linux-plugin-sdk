@@ -1,0 +1,7 @@
+{
+  "id": "com.example.uat.findpackage",
+  "displayName": "UAT find_package consumer",
+  "version": "1.0.0",
+  "types": ["filesystem"],
+  "executable": "uat_findpackage_plugin"
+}
