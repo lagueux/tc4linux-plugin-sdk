@@ -1,5 +1,6 @@
 # Build outputs
 build/
+build-*/
 dist/
 cmake-build-*/
 compile_commands.json
@@ -10,6 +11,7 @@ compile_commands.json
 .cache/
 .claude/
 .codex/
+*.user
 .DS_Store
 
 # Local environment secrets

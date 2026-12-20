@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-gcc:
+    name: GCC (Ubuntu 24.04) + CMake Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and Qt6 Core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ qt6-base-dev
+
+      - name: Configure and build (GCC, -Werror)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DTC4_PLUGINSDK_WERROR=ON
+          cmake --build build
+
+      - name: Run Catch2 test suite
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test FetchContent and find_package + bundle helper
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # 1. FetchContent smoke test (subproject defaults + bundle helper)
+          mkdir -p "$WORK/fc-src" "$WORK/fc-build"
+          cat > "$WORK/fc-src/manifest.json" <<'EOF'
+          {
+            "id": "com.example.smoke",
+            "displayName": "Smoke",
+            "version": "1.0.0",
+            "types": ["content"],
+            "executable": "smoke_plugin"
+          }
+          EOF
+          cat > "$WORK/fc-src/main.cpp" <<'EOF'
+          #include <tc4/pluginsdk/pluginsdk.hpp>
+          int main() {
+              tc4::pluginsdk::PluginServer server(tc4::pluginsdk::PluginServerConfig{
+                  .id = "com.example.smoke", .displayName = "Smoke"});
+              return 0;
+          }
+          EOF
+          cat > "$WORK/fc-src/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(smoke_fc LANGUAGES CXX)
+          include(FetchContent)
+          FetchContent_Declare(tc4pluginsdk SOURCE_DIR "${SDK_SOURCE_DIR}")
+          FetchContent_MakeAvailable(tc4pluginsdk)
+          if(TC4_PLUGINSDK_BUILD_TESTS OR TC4_PLUGINSDK_BUILD_SAMPLES)
+            message(FATAL_ERROR "Tests/samples must default OFF under FetchContent")
+          endif()
+          add_executable(smoke_plugin main.cpp)
+          target_link_libraries(smoke_plugin PRIVATE tc4::pluginsdk)
+          tc4_pluginsdk_add_tc4lplugin_bundle(
+            TARGET smoke_plugin
+            BUNDLE_NAME SmokeFC
+            MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/manifest.json"
+          )
+          EOF
+          cmake -S "$WORK/fc-src" -B "$WORK/fc-build" -G Ninja "-DSDK_SOURCE_DIR=${PWD}"
+          cmake --build "$WORK/fc-build"
+          test -f "$WORK/fc-build/SmokeFC.tc4lplugin/Contents/Resources/manifest.json"
+          test -x "$WORK/fc-build/SmokeFC.tc4lplugin/Contents/Linux/smoke_plugin"
+          test -z "$(find "$WORK/fc-build/SmokeFC.tc4lplugin" -type l)"
+
+          # 2. Install + find_package smoke test
+          cmake --install build --prefix "$WORK/prefix"
+          test ! -e "$WORK/prefix/include/tc4/pluginsdk/wire_numbers.hpp"
+          test ! -e "$WORK/prefix/include/tc4/pluginsdk/plugin_server_internal.hpp"
+          if grep -rn "${PWD}" "$WORK/prefix/lib/cmake/tc4pluginsdk"; then
+            echo "Found leaked build-tree path in installed CMake config" >&2
+            exit 1
+          fi
+
+          mkdir -p "$WORK/fp-src" "$WORK/fp-build"
+          cp "$WORK/fc-src/manifest.json" "$WORK/fc-src/main.cpp" "$WORK/fp-src/"
+          cat > "$WORK/fp-src/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(smoke_fp LANGUAGES CXX)
+          find_package(tc4pluginsdk 1.0 CONFIG REQUIRED)
+          add_executable(smoke_plugin main.cpp)
+          target_link_libraries(smoke_plugin PRIVATE tc4::pluginsdk)
+          tc4_pluginsdk_add_tc4lplugin_bundle(
+            TARGET smoke_plugin
+            BUNDLE_NAME SmokeFP
+            MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/manifest.json"
+          )
+          EOF
+          cmake -S "$WORK/fp-src" -B "$WORK/fp-build" -G Ninja "-DCMAKE_PREFIX_PATH=$WORK/prefix"
+          cmake --build "$WORK/fp-build"
+          test -f "$WORK/fp-build/SmokeFP.tc4lplugin/Contents/Resources/manifest.json"
+          test -x "$WORK/fp-build/SmokeFP.tc4lplugin/Contents/Linux/smoke_plugin"
+          test -z "$(find "$WORK/fp-build/SmokeFP.tc4lplugin" -type l)"
+
+  build-clang:
+    name: Clang (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and Qt6 Core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build clang qt6-base-dev
+
+      - name: Configure and build (Clang, -Werror)
+        run: |
+          cmake -B build-clang -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DTC4_PLUGINSDK_WERROR=ON
+          cmake --build build-clang
+
+      - name: Run Catch2 test suite
+        run: ctest --test-dir build-clang --output-on-failure
+
+  sanitizers:
+    name: Sanitizers (ASan+UBSan & TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and Qt6 Core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ qt6-base-dev
+
+      - name: Configure, build, and test (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DTC4_PLUGINSDK_WERROR=ON
+          cmake --build build-asan
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-asan --output-on-failure
+
+      - name: Configure, build, and test (TSan)
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          cmake -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DTC4_PLUGINSDK_WERROR=ON
+          cmake --build build-tsan
+          TSAN_OPTIONS=halt_on_error=1 \
+            ctest --test-dir build-tsan --output-on-failure
