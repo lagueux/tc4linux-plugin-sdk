@@ -1,0 +1,10 @@
+{
+  "id": "com.tc4linux.sample.memoryfs",
+  "displayName": "Memory File System (sample)",
+  "version": "1.0.0",
+  "minHostVersion": "1.0.0",
+  "types": ["filesystem", "content"],
+  "schemes": ["memoryfs"],
+  "fields": ["memoryfs.name"],
+  "executable": "SamplePluginMemoryFS"
+}
