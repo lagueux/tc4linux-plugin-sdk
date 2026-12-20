@@ -510,7 +510,11 @@ TEST_CASE("PluginServer maxQueuedBytes rejects overflow without blocking cancel 
     CHECK(rejected->error->kind == ErrorKind::Failed);
 
     // Inline cancel for queued id 4 still works immediately while worker is blocked on id 3.
+    // A subsequent inline hello acts as a strict FIFO barrier proving cancel(4) was processed
+    // before we release id 3.
     client.sendRequest(99, method::cancel, Cancel{.id = 4});
+    static_cast<void>(client.sendHello(hostsvc::singleReplyKeepAlive | hostsvc::requestCancellation,
+                                       /*id=*/100));
     fs->release.notify();
 
     const auto settled = client.collectUntilFinal({3, 4});

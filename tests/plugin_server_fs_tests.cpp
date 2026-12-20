@@ -332,9 +332,11 @@ class CancelRaceFS final : public FileSystemPlugin, public WritableFileSystem {
       public:
         WriteStream(CancelRaceFS &parent) : parent_(parent) {}
         void write(const QByteArray & /*data*/, HostServices & /*services*/) override {}
-        void commit(HostServices & /*services*/) override {
+        void commit(HostServices &services) override {
             parent_.commitEntered.notify();
-            static_cast<void>(parent_.commitRelease.wait());
+            // Wait until method::cancel has been processed by PluginServer, then succeed cleanly.
+            Signal never;
+            static_cast<void>(never.wait(services.stopToken()));
         }
         void abort() override { parent_.abortedWrites.fetch_add(1); }
 
@@ -355,19 +357,22 @@ class CancelRaceFS final : public FileSystemPlugin, public WritableFileSystem {
     }
 
     std::unique_ptr<PluginReadStream>
-    openRead(const std::string & /*path*/, std::uint64_t /*offset*/, HostServices & /*services*/) override {
+    openRead(const std::string & /*path*/, std::uint64_t /*offset*/, HostServices &services) override {
         openEntered.notify();
-        static_cast<void>(openRelease.wait());
-        // Deliberately returns a stream even if cancelled so PluginServer must close it!
+        // Wait until method::cancel has been processed by PluginServer, then deliberately return
+        // a stream so PluginServer must immediately close it with zero handle leak.
+        Signal never;
+        static_cast<void>(never.wait(services.stopToken()));
         return std::make_unique<ReadStream>(closedReads);
     }
 
     std::unique_ptr<PluginWriteStream> openWrite(const std::string &path,
                                                  std::optional<std::uint64_t> /*resumeAt*/,
-                                                 HostServices & /*services*/) override {
+                                                 HostServices &services) override {
         if (path == "/race-open") {
             openEntered.notify();
-            static_cast<void>(openRelease.wait());
+            Signal never;
+            static_cast<void>(never.wait(services.stopToken()));
         }
         return std::make_unique<WriteStream>(*this);
     }
@@ -711,7 +716,6 @@ TEST_CASE("PluginServer handles cancel racing openRead, openWrite, commitWrite, 
         client.sendRequest(2, method::openRead, OpenRead{.path = "/a"});
         REQUIRE(fs->openEntered.wait());
         client.sendRequest(99, method::cancel, Cancel{.id = 2});
-        fs->openRelease.notify();
 
         const auto reply = client.readResponse();
         REQUIRE(reply.has_value());
@@ -734,7 +738,6 @@ TEST_CASE("PluginServer handles cancel racing openRead, openWrite, commitWrite, 
         client.sendRequest(2, method::openWrite, OpenWrite{.path = "/race-open"});
         REQUIRE(fs->openEntered.wait());
         client.sendRequest(99, method::cancel, Cancel{.id = 2});
-        fs->openRelease.notify();
 
         const auto reply = client.readResponse();
         REQUIRE(reply.has_value());
@@ -759,7 +762,6 @@ TEST_CASE("PluginServer handles cancel racing openRead, openWrite, commitWrite, 
         client.sendRequest(3, method::commitWrite, *handle);
         REQUIRE(fs->commitEntered.wait());
         client.sendRequest(99, method::cancel, Cancel{.id = 3});
-        fs->commitRelease.notify();
 
         const auto reply = client.readResponse();
         REQUIRE(reply.has_value());
