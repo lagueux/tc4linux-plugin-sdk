@@ -207,37 +207,54 @@ void safeAbortWriteStream(const std::shared_ptr<PluginWriteStream> &stream) noex
     }
 }
 
-void RequestState::touchPluginActivity(SteadyClock::time_point now) noexcept {
+bool RequestState::touchPluginActivity(SteadyClock::time_point now) noexcept {
     lastPluginActivityNs.store(toNs(now), std::memory_order_release);
     if (keepAliveInterval.count() > 0 && maxAutoKeepAlive.count() > 0 && keepAlivePermitted()) {
         nextAutoDeadlineNs.store(toNs(now + keepAliveInterval), std::memory_order_release);
-        autoKeepAliveArmed.store(true, std::memory_order_release);
+        const bool wasArmed = autoKeepAliveArmed.exchange(true, std::memory_order_acq_rel);
+        return !wasArmed || !inHeartbeatScheduler.load(std::memory_order_acquire);
     }
+    return false;
 }
 
-bool RequestState::sendChunk(const QJsonObject &payload) {
+ChunkSendStatus RequestState::sendChunk(const QJsonObject &payload) {
     const std::scoped_lock guard(sendMutex);
     if (finalized || stopSource.stop_requested()) {
-        return false;
+        return ChunkSendStatus::SuppressedOrBroken;
     }
     const Response response{.id = id,
                             .payload = QJsonDocument(payload).toJson(QJsonDocument::Compact),
                             .error = std::nullopt,
                             .isFinal = false};
     try {
-        return writer->sendRaw(response) && !stopSource.stop_requested();
-    } catch (const std::exception &) {
-        return false;
+        if (!writer->sendRaw(response)) {
+            return ChunkSendStatus::SuppressedOrBroken;
+        }
+        return stopSource.stop_requested() ? ChunkSendStatus::SuppressedOrBroken
+                                           : ChunkSendStatus::Sent;
+    } catch (const PluginError &error) {
+        finalized = true;
+        finalizedAtomic.store(true, std::memory_order_release);
+        autoKeepAliveArmed.store(false, std::memory_order_release);
+        static_cast<void>(writer->sendErrorDirect(id, error.kind(), error.detail()));
+        return ChunkSendStatus::FinalizedWithError;
+    } catch (const std::exception &error) {
+        finalized = true;
+        finalizedAtomic.store(true, std::memory_order_release);
+        autoKeepAliveArmed.store(false, std::memory_order_release);
+        static_cast<void>(writer->sendErrorDirect(id, ErrorKind::Failed, error.what()));
+        return ChunkSendStatus::FinalizedWithError;
     }
 }
 
-bool RequestState::sendProgressKeepAlive(const Progress &progress) {
+bool RequestState::sendProgressKeepAlive(const Progress &progress, bool &needsHeartbeatRearm) {
+    needsHeartbeatRearm = false;
     const std::scoped_lock guard(sendMutex);
     if (finalized || stopSource.stop_requested()) {
         return false;
     }
     const auto now = SteadyClock::now();
-    touchPluginActivity(now);
+    needsHeartbeatRearm = touchPluginActivity(now);
     if (!keepAlivePermitted()) {
         return !stopSource.stop_requested() && !writer->broken();
     }
@@ -267,14 +284,15 @@ bool RequestState::sendProgressKeepAlive(const Progress &progress) {
     }
 }
 
-bool RequestState::sendEmptyKeepAlive(bool isPluginOriginated) {
+bool RequestState::sendEmptyKeepAlive(bool isPluginOriginated, bool &needsHeartbeatRearm) {
+    needsHeartbeatRearm = false;
     const std::scoped_lock guard(sendMutex);
     if (finalized || stopSource.stop_requested()) {
         return false;
     }
     const auto now = SteadyClock::now();
     if (isPluginOriginated) {
-        touchPluginActivity(now);
+        needsHeartbeatRearm = touchPluginActivity(now);
     }
     if (!keepAlivePermitted()) {
         return !stopSource.stop_requested() && !writer->broken();
@@ -326,6 +344,7 @@ FinalizeResult RequestState::sendFinalPayload(const QJsonObject &payload) {
         return FinalizeResult::AlreadyFinalized;
     }
     finalized = true;
+    finalizedAtomic.store(true, std::memory_order_release);
     autoKeepAliveArmed.store(false, std::memory_order_release);
     if (stopSource.stop_requested()) {
         static_cast<void>(writer->sendErrorDirect(id, ErrorKind::Cancelled, {}));
@@ -352,6 +371,7 @@ FinalizeResult RequestState::sendFinalEmpty() {
         return FinalizeResult::AlreadyFinalized;
     }
     finalized = true;
+    finalizedAtomic.store(true, std::memory_order_release);
     autoKeepAliveArmed.store(false, std::memory_order_release);
     if (stopSource.stop_requested()) {
         static_cast<void>(writer->sendErrorDirect(id, ErrorKind::Cancelled, {}));
@@ -376,19 +396,32 @@ void RequestState::sendFinalError(ErrorKind kind, std::string detail) {
         return;
     }
     finalized = true;
+    finalizedAtomic.store(true, std::memory_order_release);
     autoKeepAliveArmed.store(false, std::memory_order_release);
     static_cast<void>(writer->sendErrorDirect(id, kind, std::move(detail)));
 }
 
-RequestHostServices::RequestHostServices(std::shared_ptr<RequestState> state)
-    : state_(std::move(state)) {}
+RequestHostServices::RequestHostServices(
+    std::shared_ptr<RequestState> state,
+    std::function<void(const std::shared_ptr<RequestState> &)> rearmHeartbeat)
+    : state_(std::move(state)), rearmHeartbeat_(std::move(rearmHeartbeat)) {}
 
 bool RequestHostServices::report(const Progress &progress) {
-    return state_->sendProgressKeepAlive(progress);
+    bool needsRearm = false;
+    const bool ok = state_->sendProgressKeepAlive(progress, needsRearm);
+    if (ok && needsRearm && rearmHeartbeat_) {
+        rearmHeartbeat_(state_);
+    }
+    return ok;
 }
 
 bool RequestHostServices::keepAlive() {
-    return state_->sendEmptyKeepAlive(/*isPluginOriginated=*/true);
+    bool needsRearm = false;
+    const bool ok = state_->sendEmptyKeepAlive(/*isPluginOriginated=*/true, needsRearm);
+    if (ok && needsRearm && rearmHeartbeat_) {
+        rearmHeartbeat_(state_);
+    }
+    return ok;
 }
 
 int RequestHostServices::grantedServices() const noexcept {
@@ -517,11 +550,19 @@ void PluginServer::Impl::handleCancel(const Request &request) {
 }
 
 void PluginServer::Impl::registerHeartbeat(const std::shared_ptr<detail::RequestState> &state) {
-    if (!state->autoKeepAliveArmed.load(std::memory_order_acquire)) {
+    if (!state->autoKeepAliveArmed.load(std::memory_order_acquire) ||
+        state->finalizedAtomic.load(std::memory_order_acquire) ||
+        state->stopSource.stop_requested()) {
         return;
     }
     {
         const std::scoped_lock lock(heartbeatMutex);
+        if (heartbeatStop || state->finalizedAtomic.load(std::memory_order_acquire) ||
+            !state->autoKeepAliveArmed.load(std::memory_order_acquire) ||
+            state->stopSource.stop_requested()) {
+            return;
+        }
+        state->inHeartbeatScheduler.store(true, std::memory_order_release);
         heartbeatEntries[state->generation] = state;
     }
     heartbeatCv.notify_one();
@@ -529,7 +570,10 @@ void PluginServer::Impl::registerHeartbeat(const std::shared_ptr<detail::Request
 
 void PluginServer::Impl::unregisterHeartbeat(std::uint64_t generation) {
     const std::scoped_lock lock(heartbeatMutex);
-    heartbeatEntries.erase(generation);
+    if (const auto found = heartbeatEntries.find(generation); found != heartbeatEntries.end()) {
+        found->second->inHeartbeatScheduler.store(false, std::memory_order_release);
+        heartbeatEntries.erase(found);
+    }
 }
 
 void PluginServer::Impl::heartbeatLoop() {
@@ -545,7 +589,9 @@ void PluginServer::Impl::heartbeatLoop() {
             for (auto it = heartbeatEntries.begin(); it != heartbeatEntries.end();) {
                 const auto &entry = it->second;
                 if (!entry->autoKeepAliveArmed.load(std::memory_order_acquire) ||
+                    entry->finalizedAtomic.load(std::memory_order_acquire) ||
                     entry->stopSource.stop_requested()) {
+                    entry->inHeartbeatScheduler.store(false, std::memory_order_release);
                     it = heartbeatEntries.erase(it);
                     continue;
                 }
@@ -662,7 +708,11 @@ void PluginServer::Impl::executeTask(detail::QueuedTask &task) {
     };
 
     try {
-        detail::RequestHostServices services(task.state);
+        detail::RequestHostServices services(
+            task.state,
+            [this](const std::shared_ptr<detail::RequestState> &state) {
+                registerHeartbeat(state);
+            });
         // Cancel while still queued: skip plugin callback, release ticket via RAII guard.
         if (services.isCancelled()) {
             task.state->sendFinalError(ErrorKind::Cancelled, {});
@@ -741,7 +791,7 @@ void PluginServer::Impl::dispatchArchiveEntries(
                 ArchiveEntries frame{.entries = std::move(batch)};
                 batch.clear();
                 batch.reserve(detail::kArchiveBatchSize);
-                if (!state->sendChunk(frame.toJson())) {
+                if (state->sendChunk(frame.toJson()) != detail::ChunkSendStatus::Sent) {
                     pipeBroken = true;
                     return false;
                 }

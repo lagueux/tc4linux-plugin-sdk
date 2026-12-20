@@ -177,7 +177,8 @@ void PluginServer::Impl::dispatchFileSystem(const Request &request,
                 if (batch.empty()) {
                     return true; // skip empty intermediate batches
                 }
-                if (!state->sendChunk(Entries{.entries = std::move(batch)}.toJson())) {
+                if (state->sendChunk(Entries{.entries = std::move(batch)}.toJson()) !=
+                    detail::ChunkSendStatus::Sent) {
                     pipeBroken = true;
                     return false;
                 }

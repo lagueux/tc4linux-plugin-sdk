@@ -75,6 +75,12 @@ enum class FinalizeResult : std::uint8_t {
     AlreadyFinalized
 };
 
+enum class ChunkSendStatus : std::uint8_t {
+    Sent,
+    SuppressedOrBroken,
+    FinalizedWithError
+};
+
 struct RequestState {
     int id = 0;
     std::uint64_t generation = 0;
@@ -96,14 +102,16 @@ struct RequestState {
     std::atomic<std::int64_t> lastPluginActivityNs{0};
     std::atomic<std::int64_t> nextAutoDeadlineNs{0};
     std::atomic<bool> autoKeepAliveArmed{false};
+    std::atomic<bool> inHeartbeatScheduler{false};
+    std::atomic<bool> finalizedAtomic{false};
 
     [[nodiscard]] bool keepAlivePermitted() const noexcept {
         return longSingleReply && ((grantedServices & hostsvc::singleReplyKeepAlive) != 0);
     }
 
-    [[nodiscard]] bool sendChunk(const QJsonObject &payload);
-    [[nodiscard]] bool sendProgressKeepAlive(const Progress &progress);
-    [[nodiscard]] bool sendEmptyKeepAlive(bool isPluginOriginated);
+    [[nodiscard]] ChunkSendStatus sendChunk(const QJsonObject &payload);
+    [[nodiscard]] bool sendProgressKeepAlive(const Progress &progress, bool &needsHeartbeatRearm);
+    [[nodiscard]] bool sendEmptyKeepAlive(bool isPluginOriginated, bool &needsHeartbeatRearm);
     void tryFireAutoKeepAlive(SteadyClock::time_point now);
 
     [[nodiscard]] FinalizeResult sendFinalPayload(const QJsonObject &payload);
@@ -111,12 +119,13 @@ struct RequestState {
     void sendFinalError(ErrorKind kind, std::string detail);
 
   private:
-    void touchPluginActivity(SteadyClock::time_point now) noexcept;
+    [[nodiscard]] bool touchPluginActivity(SteadyClock::time_point now) noexcept;
 };
 
 class RequestHostServices final : public HostServices {
   public:
-    explicit RequestHostServices(std::shared_ptr<RequestState> state);
+    RequestHostServices(std::shared_ptr<RequestState> state,
+                        std::function<void(const std::shared_ptr<RequestState> &)> rearmHeartbeat);
 
     bool report(const Progress &progress) override;
     bool keepAlive() override;
@@ -128,6 +137,7 @@ class RequestHostServices final : public HostServices {
 
   private:
     std::shared_ptr<RequestState> state_;
+    std::function<void(const std::shared_ptr<RequestState> &)> rearmHeartbeat_;
 };
 
 struct HandleLane {
